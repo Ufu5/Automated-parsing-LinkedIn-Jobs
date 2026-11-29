@@ -1,0 +1,214 @@
+/**
+ * Creates a custom menu in the Google Sheets UI when opened.
+ */
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('Career Assistant')
+    .addItem('Generate Prep Pack for Selected Row', 'runCareerAssistant')
+    .addToUi();
+}
+
+/**
+ * Reads the highlighted row in the spreadsheet, queries Gemini with search grounding, 
+ * and spins up a dedicated job-preparation sheet tab.
+ */
+function runCareerAssistant() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheets()[0]; // Active alerts sheet
+  const activeCell = sheet.getActiveCell();
+  const activeRow = activeCell.getRow();
+  
+  if (activeRow === 1) {
+    SpreadsheetApp.getUi().alert("Selection Error: Please click inside a row containing job data (below the header row).");
+    return;
+  }
+  
+  // Fetch active row details (Date, Title, Company, Score, Tier, Strengths, Gaps, Link)
+  const rowData = sheet.getRange(activeRow, 1, 1, 8).getValues()[0];
+  const jobTitle = rowData[1];
+  const company = rowData[2];
+  const strengths = rowData[5];
+  const gaps = rowData[6];
+  const url = rowData[7];
+  
+  if (!jobTitle || !company) {
+    SpreadsheetApp.getUi().alert("Missing Data: Ensure the selected row contains a valid Job Title and Company.");
+    return;
+  }
+  
+  SpreadsheetApp.getActiveSpreadsheet().toast("Researching company & generating prep pack...", "Career Assistant", 10);
+  
+  // Construct the search-grounded prompt
+  const prompt = generateAssistantPrompt(jobTitle, company, strengths, gaps);
+  
+  try {
+    // Note: GEMINI_API_KEY is globally shared from your Code.gs file
+    const rawOutput = callGeminiWithSearch(GEMINI_API_KEY, prompt, RESUME_TEXT);
+    
+    // Parse the section blocks returned by Gemini
+    const parsedData = parseAssistantOutput(rawOutput);
+    
+    // Create and format the target Sheet tab
+    buildPrepSheet(ss, company, jobTitle, url, parsedData);
+    
+    SpreadsheetApp.getActiveSpreadsheet().toast("Success! Tab generated.", "Career Assistant", 5);
+  } catch (e) {
+    Logger.log("Career Assistant Error: " + e.message);
+    SpreadsheetApp.getUi().alert("Error: " + e.message);
+  }
+}
+
+/**
+ * Builds the Prompt utilizing Gemini's search grounding tool.
+ */
+function generateAssistantPrompt(jobTitle, company, strengths, gaps) {
+  return `
+You are an elite career development assistant and job market research expert.
+
+I am applying to the following position:
+- Role: ${jobTitle}
+- Company: ${company}
+- Strengths identified: ${strengths}
+- Core gaps identified: ${gaps}
+
+### STEP 1: DEEP RESEARCH
+Conduct a real-time Google search for current information about the company "${company}". Search for:
+1. Crunchbase details (such as funding history, recent funding rounds, and valuations).
+2. Product Hunt launches (notable products, launch feedback, community reception).
+3. Glassdoor reviews (general culture, pros, cons, and current employee sentiment).
+
+### STEP 2: GENERATE DELIVERABLES
+Generate three highly detailed prep assets. You must strictly partition your output using the precise header strings listed below as delimiters. Do not deviate from these header titles as they are used for parsing:
+
+--- SECTION 1: RESUME TAILORING ---
+Draft 3 tailored resume bullet points customized for this job description.
+- For each bullet point, incorporate realistic, believable metrics (e.g., "Scaled throughput by 24%", "reduced pipeline latency by 1.2s").
+- Bold key **ATS keywords** relevant to this job title (e.g., "**System Architecture**", "**React Optimization**").
+
+--- SECTION 2: COMPANY RESEARCH ---
+Based on your search grounding, construct a summary explaining:
+- Crunchbase: Highlight funding, investment rounds, and size.
+- Product Hunt: Explain current product positioning, launches, and tech community feedback.
+- Glassdoor: Outline key company culture traits, positive trends, and common employee complaints or challenges.
+
+--- SECTION 3: INTERVIEW PREPARATION ---
+- Hiring Manager Identity: Based on standard structural templates, predict the most likely title of the decision-maker (e.g., "Director of Platform Infrastructure").
+- Interview Stage Strategy: Map out specific preparation notes for three core interview stages:
+  1. Recruiter Screen: Focus points and self-introduction adjustments.
+  2. Technical Interview: Mock technical scenarios and design questions relevant to this company's platform scale.
+  3. Executive & Culture Fit: Behavioral expectations and targeted questions to ask the interviewer.
+`;
+}
+
+/**
+ * Executes a POST request to the Gemini API utilizing built-in Google Search Grounding.
+ */
+function callGeminiWithSearch(apiKey, prompt, resume) {
+  const url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + apiKey;
+  
+  const fullPrompt = prompt + "\n\nMy Resume Context:\n" + resume;
+  
+  const payload = {
+    contents: [
+      {
+        parts: [
+          { text: fullPrompt }
+        ]
+      }
+    ],
+    tools: [
+      {
+        google_search: {} // Enables real-time Google search grounding [1.1.2]
+      }
+    ]
+  };
+
+  const options = {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  };
+
+  const response = UrlFetchApp.fetch(url, options);
+  const responseCode = response.getResponseCode();
+  const responseText = response.getContentText();
+
+  if (responseCode !== 200) {
+    throw new Error("Gemini Connection Error (Code " + responseCode + "): " + responseText);
+  }
+
+  const json = JSON.parse(responseText);
+  
+  if (!json.candidates || json.candidates.length === 0) {
+    throw new Error("Empty candidate list returned by Gemini.");
+  }
+  
+  return json.candidates[0].content.parts[0].text;
+}
+
+/**
+ * Splits Gemini's response using the defined delimiters.
+ */
+function parseAssistantOutput(text) {
+  const defaultObj = { resume: text, research: "Incomplete parse", prep: "Incomplete parse" };
+  
+  const parts = text.split("--- SECTION 1: RESUME TAILORING ---");
+  if (parts.length < 2) return defaultObj;
+  
+  const subParts = parts[1].split("--- SECTION 2: COMPANY RESEARCH ---");
+  if (subParts.length < 2) return defaultObj;
+  
+  const subParts2 = subParts[1].split("--- SECTION 3: INTERVIEW PREPARATION ---");
+  if (subParts2.length < 2) return defaultObj;
+  
+  return {
+    resume: subParts[0].trim(),
+    research: subParts2[0].trim(),
+    prep: subParts2[1].trim()
+  };
+}
+
+/**
+ * Generates and formats a visually structured sheet tab for target interview prep.
+ */
+function buildPrepSheet(ss, company, jobTitle, url, parsedData) {
+  // Construct a clean tab name, stripping special characters (limit to 30 characters)
+  const cleanName = company.replace(/[^a-zA-Z0-9 ]/g, "").substring(0, 20);
+  const tabName = "Prep - " + cleanName;
+  
+  let prepSheet = ss.getSheetByName(tabName);
+  if (prepSheet) {
+    ss.deleteSheet(prepSheet); // Delete prior outputs if they exist to overwrite fresh data
+  }
+  
+  prepSheet = ss.insertSheet(tabName);
+  const todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd");
+  
+  // Style Block A1:Title
+  prepSheet.getRange("A1").setValue("CAREER ASSISTANT PREP PACK").setFontWeight("bold").setFontSize(16).setBackground("#1c3d5a").setFontColor("#ffffff");
+  prepSheet.getRange("A2").setValue("Target Role: " + jobTitle + " @ " + company).setFontStyle("italic").setFontSize(11);
+  prepSheet.getRange("A3").setValue("Generated: " + todayStr + " | Job URL: " + url).setFontSize(9).setFontColor("#666666");
+  
+  // Style Block 1: Resume Draft
+  prepSheet.getRange("A5").setValue("1. RESUME TAILORING (ATS KEYWORDS & METRIC BUILDERS)").setFontWeight("bold").setFontSize(12).setBackground("#f1f5f9");
+  prepSheet.getRange("A6").setValue(parsedData.resume);
+  
+  // Style Block 2: Company Research
+  prepSheet.getRange("A8").setValue("2. COMPANY DEEP-DIVE RESEARCH (Crunchbase, Glassdoor, Product Hunt)").setFontWeight("bold").setFontSize(12).setBackground("#f1f5f9");
+  prepSheet.getRange("A9").setValue(parsedData.research);
+  
+  // Style Block 3: Interview Strategy
+  prepSheet.getRange("A11").setValue("3. INTERVIEW PREP MATRIX & HIRING STAGE STRATEGY").setFontWeight("bold").setFontSize(12).setBackground("#f1f5f9");
+  prepSheet.getRange("A12").setValue(parsedData.prep);
+  
+  // Clean Formatting
+  prepSheet.setColumnWidth(1, 900); // Keep content in a single wide column for easy reading
+  prepSheet.getRange("A1:A12").setVerticalAlignment("top");
+  prepSheet.getRange("A6").setWrap(true);
+  prepSheet.getRange("A9").setWrap(true);
+  prepSheet.getRange("A12").setWrap(true);
+  
+  // Make output sheet active
+  ss.setActiveSheet(prepSheet);
+}
